@@ -1,0 +1,142 @@
+name: Testes e executável
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  testes:
+    name: Testes (PHP ${{ matrix.php }}, ${{ matrix.banco }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.4', '8.3']
+        banco: [sqlite, mysql]
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_mysql, pdo_sqlite, mbstring
+          coverage: none
+
+      - name: Verificar sintaxe
+        run: find . -name '*.php' -not -path './.git/*' -print0 | xargs -0 -n1 php -l
+
+      - name: Subir servidor
+        env:
+          MINOS_DB_DRIVER: ${{ matrix.banco }}
+          MINOS_DB_HOST: 127.0.0.1
+          MINOS_DB_USER: root
+          MINOS_DB_PASS: root
+          MINOS_SQLITE_PATH: ${{ runner.temp }}/minos.db
+        run: |
+          php -d display_errors=1 -d html_errors=0 -d error_reporting=-1 -d log_errors=1 \
+              -S 127.0.0.1:8000 > servidor.log 2>&1 &
+          sleep 2
+
+      - name: Teste de fumaça
+        run: bash tests/smoke.sh
+
+      - name: Conferir log do servidor
+        if: always()
+        run: |
+          cat servidor.log | grep -vE 'Accepted|Closing|\[(200|302|403)\]' | tail -50 || true
+          if grep -E 'PHP (Warning|Fatal|Notice|Deprecated|Parse)' servidor.log; then exit 1; fi
+
+  executavel:
+    name: Gerar Minos.exe (Windows)
+    needs: testes
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Baixar PHP Desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TMP=$(cygpath -u "$RUNNER_TEMP")
+          gh release download chrome-v130.1 --repo cztomczak/phpdesktop \
+             --pattern 'phpdesktop-chrome-130.1-php-8.3.zip' --dir "$TMP"
+          7z x -o"$RUNNER_TEMP\\pd" "$RUNNER_TEMP\\phpdesktop-chrome-130.1-php-8.3.zip" > /dev/null
+          find "$TMP/pd" -maxdepth 2 | head -40
+
+      - name: Montar pasta do Minos
+        run: bash packaging/build.sh "$(cygpath -u "$RUNNER_TEMP")/pd" dist/Minos
+
+      - name: Ícone do executável
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo electron/rcedit --pattern 'rcedit-x64.exe' --dir dist
+          ./dist/rcedit-x64.exe dist/Minos/Minos.exe --set-icon packaging/minos.ico \
+             --set-version-string ProductName Minos --set-version-string FileDescription "Minos" \
+             --set-version-string CompanyName "Minos"
+          rm -f dist/rcedit-x64.exe
+
+      - name: Testar com o PHP empacotado
+        run: |
+          OUT="$(pwd)/dist/Minos"
+          PHPEXE="$OUT/php/php.exe"
+          if [[ ! -f "$PHPEXE" ]]; then echo "php.exe não incluído no PHP Desktop; pulando"; ls "$OUT/php"; exit 0; fi
+          cd "$OUT/php"
+          ./php.exe -c php.ini -m 2>&1 | tee "$RUNNER_TEMP/mods.txt"
+          if grep -q 'Warning' "$RUNNER_TEMP/mods.txt"; then echo '::error::PHP empacotado com avisos na inicialização'; exit 1; fi
+          grep -q '^pdo_sqlite' "$RUNNER_TEMP/mods.txt" || { echo '::error::pdo_sqlite ausente'; exit 1; }
+          ./php.exe -c php.ini -d display_errors=1 -d html_errors=0 -S 127.0.0.1:8000 -t "$OUT/www" > "$RUNNER_TEMP/srv.log" 2>&1 &
+          SRV=$!
+          sleep 3
+          cd "$GITHUB_WORKSPACE"
+          bash tests/smoke.sh | tee "$RUNNER_TEMP/smoke.txt"
+          echo "::notice title=Teste com o PHP empacotado::$(tail -1 "$RUNNER_TEMP/smoke.txt")"
+          kill $SRV || true; taskkill //F //IM php.exe || true
+          sleep 1
+          rm -f "$OUT/www/data/"*.db*
+
+      - name: Compactar
+        run: |
+          rm -f dist/Minos/www/data/*.db*
+          cd dist && 7z a -tzip Minos-Windows.zip Minos > /dev/null && ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Minos-Windows
+          path: dist/Minos-Windows.zip
+
+      - name: Publicar Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Minos-Windows.zip
+          name: Minos ${{ github.ref_name }}
+          body: |
+            ## Minos para Windows
+
+            1. Baixe **Minos-Windows.zip** abaixo.
+            2. Extraia a pasta (não rode de dentro do .zip).
+            3. Dê dois cliques em **Minos.exe**.
+
+            Não precisa instalar PHP, MySQL nem XAMPP: tudo vem dentro da pasta.
+            Na primeira vez você cria o administrador (marque "dados de demonstração" para testar).
+            Os dados ficam em `www\data\minos.db`.
